@@ -12,6 +12,9 @@ param(
     [Parameter()]
     [string]$Target = '',
 
+    [Parameter()]
+    [string[]]$Patches,
+
     [Parameter(DontShow = $true)]
     [switch]$SelfTest
 )
@@ -76,7 +79,7 @@ function Invoke-PatcherCli {
     param(
         [string]$TargetPath,
         [string]$Mode,
-        [bool]$IncludeK1Pro,
+        [string[]]$SelectedPatches,
         [bool]$PumpEvents = $false
     )
 
@@ -100,9 +103,8 @@ function Invoke-PatcherCli {
     $argList.Add((Format-ProcessArg $TargetPath))
     $argList.Add('-Mode')
     $argList.Add($Mode)
-    if ($IncludeK1Pro) {
-        $argList.Add('-IncludeK1Pro')
-    }
+    $argList.Add('-Patches')
+    $argList.Add((Format-ProcessArg ($SelectedPatches -join ',')))
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $hostExe
@@ -216,9 +218,28 @@ function Confirm-CloseRunningStreamDock {
 
 $initialTarget = if (-not [string]::IsNullOrWhiteSpace($Target)) { $Target } else { Find-StreamDockExe }
 
+$initialPatchSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+if ($null -ne $Patches -and $Patches.Count -gt 0) {
+    foreach ($item in $Patches) {
+        if ($null -eq $item) { continue }
+        foreach ($part in $item.Split(',')) {
+            $tok = $part.Trim().ToLowerInvariant()
+            if ($tok -eq 'all') {
+                [void]$initialPatchSet.Add('region_gate')
+                [void]$initialPatchSet.Add('k1pro_dropdown')
+                [void]$initialPatchSet.Add('background_focus')
+            } elseif (-not [string]::IsNullOrEmpty($tok)) {
+                [void]$initialPatchSet.Add($tok)
+            }
+        }
+    }
+} else {
+    [void]$initialPatchSet.Add('region_gate')
+}
+
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Stream Dock Region-Lock Patcher'
-$form.ClientSize = New-Object System.Drawing.Size(640, 420)
+$form.Text = 'Stream Dock Patcher'
+$form.ClientSize = New-Object System.Drawing.Size(640, 476)
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
@@ -249,35 +270,50 @@ $lblStatus.Size = New-Object System.Drawing.Size(608, 24)
 $lblStatus.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
 $form.Controls.Add($lblStatus)
 
+$chkRegionGate = New-Object System.Windows.Forms.CheckBox
+$chkRegionGate.Text = 'Unlock language region lock (use English with mainland China models)'
+$chkRegionGate.Location = New-Object System.Drawing.Point(16, 82)
+$chkRegionGate.Size = New-Object System.Drawing.Size(608, 24)
+$chkRegionGate.Checked = $initialPatchSet.Contains('region_gate')
+$form.Controls.Add($chkRegionGate)
+
+$chkBackgroundFocus = New-Object System.Windows.Forms.CheckBox
+$chkBackgroundFocus.Text = 'Fix --RunInBackground focus-stealing handover (prevent window popup)'
+$chkBackgroundFocus.Location = New-Object System.Drawing.Point(16, 108)
+$chkBackgroundFocus.Size = New-Object System.Drawing.Size(608, 24)
+$chkBackgroundFocus.Checked = $initialPatchSet.Contains('background_focus')
+$form.Controls.Add($chkBackgroundFocus)
+
 $chkK1Pro = New-Object System.Windows.Forms.CheckBox
-$chkK1Pro.Text = 'Also unlock K1Pro language dropdown (only needed for K1Pro models)'
-$chkK1Pro.Location = New-Object System.Drawing.Point(16, 82)
+$chkK1Pro.Text = 'Unlock K1Pro language dropdown (only needed for K1Pro models)'
+$chkK1Pro.Location = New-Object System.Drawing.Point(16, 134)
 $chkK1Pro.Size = New-Object System.Drawing.Size(608, 24)
+$chkK1Pro.Checked = $initialPatchSet.Contains('k1pro_dropdown')
 $form.Controls.Add($chkK1Pro)
 
 $btnPatch = New-Object System.Windows.Forms.Button
-$btnPatch.Text = 'Patch (Enable English)'
-$btnPatch.Location = New-Object System.Drawing.Point(16, 114)
-$btnPatch.Size = New-Object System.Drawing.Size(185, 32)
+$btnPatch.Text = 'Apply Selected'
+$btnPatch.Location = New-Object System.Drawing.Point(16, 168)
+$btnPatch.Size = New-Object System.Drawing.Size(175, 32)
 $btnPatch.Enabled = $false
 $form.Controls.Add($btnPatch)
 
 $btnRestore = New-Object System.Windows.Forms.Button
-$btnRestore.Text = 'Restore Original'
-$btnRestore.Location = New-Object System.Drawing.Point(211, 114)
-$btnRestore.Size = New-Object System.Drawing.Size(165, 32)
+$btnRestore.Text = 'Revert Selected'
+$btnRestore.Location = New-Object System.Drawing.Point(201, 168)
+$btnRestore.Size = New-Object System.Drawing.Size(175, 32)
 $btnRestore.Enabled = $false
 $form.Controls.Add($btnRestore)
 
 $btnRefresh = New-Object System.Windows.Forms.Button
 $btnRefresh.Text = 'Refresh Status'
-$btnRefresh.Location = New-Object System.Drawing.Point(386, 114)
+$btnRefresh.Location = New-Object System.Drawing.Point(386, 168)
 $btnRefresh.Size = New-Object System.Drawing.Size(130, 32)
 $form.Controls.Add($btnRefresh)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(16, 158)
-$txtLog.Size = New-Object System.Drawing.Size(608, 222)
+$txtLog.Location = New-Object System.Drawing.Point(16, 212)
+$txtLog.Size = New-Object System.Drawing.Size(608, 224)
 $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
 $txtLog.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
@@ -286,13 +322,21 @@ $txtLog.BackColor = [System.Drawing.SystemColors]::Window
 $form.Controls.Add($txtLog)
 
 $lblFooter = New-Object System.Windows.Forms.Label
-$lblFooter.Text = 'After patching, open Stream Dock -> Settings -> Language -> English.'
-$lblFooter.Location = New-Object System.Drawing.Point(16, 389)
+$lblFooter.Text = 'Select any combination of patches above. Re-run after Stream Dock updates.'
+$lblFooter.Location = New-Object System.Drawing.Point(16, 445)
 $lblFooter.Size = New-Object System.Drawing.Size(608, 22)
 $lblFooter.ForeColor = [System.Drawing.Color]::DimGray
 $form.Controls.Add($lblFooter)
 
 $script:IsBusy = $false
+
+$getSelectedPatches = {
+    $selected = New-Object System.Collections.Generic.List[string]
+    if ($chkRegionGate.Checked) { $selected.Add('region_gate') }
+    if ($chkK1Pro.Checked) { $selected.Add('k1pro_dropdown') }
+    if ($chkBackgroundFocus.Checked) { $selected.Add('background_focus') }
+    return ,$selected.ToArray()
+}
 
 $setBusy = {
     param([bool]$Busy)
@@ -303,12 +347,16 @@ $setBusy = {
         $btnRestore.Enabled = $false
         $btnRefresh.Enabled = $false
         $btnBrowse.Enabled = $false
+        $chkRegionGate.Enabled = $false
+        $chkBackgroundFocus.Enabled = $false
         $chkK1Pro.Enabled = $false
         $txtTarget.Enabled = $false
     } else {
         $form.UseWaitCursor = $false
         $btnRefresh.Enabled = $true
         $btnBrowse.Enabled = $true
+        $chkRegionGate.Enabled = $true
+        $chkBackgroundFocus.Enabled = $true
         $chkK1Pro.Enabled = $true
         $txtTarget.Enabled = $true
     }
@@ -326,7 +374,17 @@ $refreshStatus = {
         return
     }
 
-    $res = Invoke-PatcherCli -TargetPath $path -Mode 'Check' -IncludeK1Pro ([bool]$chkK1Pro.Checked) -PumpEvents (-not [bool]$SelfTest)
+    $selected = & $getSelectedPatches
+    if ($selected.Length -eq 0) {
+        $lblStatus.Text = 'Status: Select at least one patch'
+        $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
+        $btnPatch.Enabled = $false
+        $btnRestore.Enabled = $false
+        $txtLog.Text = 'Check one or more patches above to inspect, apply, or revert.'
+        return
+    }
+
+    $res = Invoke-PatcherCli -TargetPath $path -Mode 'Check' -SelectedPatches $selected -PumpEvents (-not [bool]$SelfTest)
     $combined = ($res.StdOut + "`n" + $res.StdErr).Trim()
     $txtLog.Text = ($combined -replace "`r?`n", "`r`n")
 
@@ -344,12 +402,12 @@ $refreshStatus = {
     $patchedCount = $patchedMatches.Count
 
     if ($unpatchedCount -gt 0 -and $patchedCount -eq 0) {
-        $lblStatus.Text = 'Status: Unpatched (Ready to enable English)'
+        $lblStatus.Text = 'Status: Unpatched (Ready to apply selected)'
         $lblStatus.ForeColor = [System.Drawing.Color]::DarkBlue
         $btnPatch.Enabled = $true
         $btnRestore.Enabled = $false
     } elseif ($patchedCount -gt 0 -and $unpatchedCount -eq 0) {
-        $lblStatus.Text = 'Status: Patched (English enabled)'
+        $lblStatus.Text = 'Status: Patched (All selected active)'
         $lblStatus.ForeColor = [System.Drawing.Color]::DarkGreen
         $btnPatch.Enabled = $false
         $btnRestore.Enabled = $true
@@ -369,6 +427,11 @@ $refreshStatus = {
 $runAction = {
     param([string]$ActionMode, [string]$SuccessTitle)
 
+    $selected = & $getSelectedPatches
+    if ($selected.Length -eq 0) {
+        return
+    }
+
     $path = $txtTarget.Text.Trim()
     if (-not (Confirm-CloseRunningStreamDock -TargetPath $path)) {
         return
@@ -380,12 +443,12 @@ $runAction = {
         if ($ActionMode -eq 'Apply') {
             $lblStatus.Text = 'Status: Applying patch (approve UAC prompt if shown)...'
         } else {
-            $lblStatus.Text = 'Status: Restoring original (approve UAC prompt if shown)...'
+            $lblStatus.Text = 'Status: Reverting patch (approve UAC prompt if shown)...'
         }
         $lblStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
         [System.Windows.Forms.Application]::DoEvents()
 
-        $res = Invoke-PatcherCli -TargetPath $path -Mode $ActionMode -IncludeK1Pro ([bool]$chkK1Pro.Checked) -PumpEvents (-not [bool]$SelfTest)
+        $res = Invoke-PatcherCli -TargetPath $path -Mode $ActionMode -SelectedPatches $selected -PumpEvents (-not [bool]$SelfTest)
         $combined = ($res.StdOut + "`n" + $res.StdErr).Trim()
         & $refreshStatus
         if (-not [string]::IsNullOrEmpty($combined)) {
@@ -394,8 +457,13 @@ $runAction = {
         }
 
         if ($res.ExitCode -eq 0) {
+            $detailMsg = if ($ActionMode -eq 'Apply' -and ($selected -contains 'region_gate' -or $selected -contains 'k1pro_dropdown')) {
+                "$SuccessTitle`r`n`r`nYou can now open Stream Dock (and select English in Settings -> Language if needed)."
+            } else {
+                "$SuccessTitle`r`n`r`nYou can now reopen Stream Dock."
+            }
             [System.Windows.Forms.MessageBox]::Show(
-                "$SuccessTitle`r`n`r`nYou can now open Stream Dock and select English in Settings -> Language.",
+                $detailMsg,
                 'Success',
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Information
@@ -436,6 +504,14 @@ $btnBrowse.Add_Click({
     }
 })
 
+$chkRegionGate.Add_CheckedChanged({
+    & $refreshStatus
+})
+
+$chkBackgroundFocus.Add_CheckedChanged({
+    & $refreshStatus
+})
+
 $chkK1Pro.Add_CheckedChanged({
     & $refreshStatus
 })
@@ -445,16 +521,18 @@ $btnRefresh.Add_Click({
 })
 
 $btnPatch.Add_Click({
-    & $runAction 'Apply' 'Stream Dock has been patched!'
+    & $runAction 'Apply' 'Selected Stream Dock patch(es) have been applied!'
 })
 
 $btnRestore.Add_Click({
-    & $runAction 'Revert' 'Stream Dock has been restored to its original state!'
+    & $runAction 'Revert' 'Selected Stream Dock patch(es) have been reverted!'
 })
 
 if ($SelfTest) {
     & $refreshStatus
+    $sel = & $getSelectedPatches
     Write-Output ("GUI_TARGET={0}" -f $txtTarget.Text)
+    Write-Output ("GUI_PATCHES={0}" -f ($sel -join ','))
     Write-Output ("GUI_STATUS={0}" -f $lblStatus.Text)
     Write-Output ("GUI_PATCH_ENABLED={0}" -f $btnPatch.Enabled)
     Write-Output ("GUI_RESTORE_ENABLED={0}" -f $btnRestore.Enabled)

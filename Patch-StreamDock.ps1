@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
-    Idempotent, anchor-verified patcher for StreamDock.exe mainland China language lock.
+    Idempotent, anchor-verified binary patcher for StreamDock.exe.
 
 .DESCRIPTION
-    Parses the PE32+ (x64) headers of StreamDock.exe, locates the region-gate instruction
-    via masked byte patterns and .rdata string-xref anchors, and safely checks, applies,
-    or reverts the 1-byte patch (plus optional K1Pro dropdown patch).
+    Parses the PE32+ (x64) headers of StreamDock.exe, locates patch sites via
+    masked byte patterns, control-flow verification, and .rdata string-xref anchors,
+    and safely checks, applies, or reverts selected patches:
+      - region_gate: bypass mainland China language lock (Hotspot/AJAZZ)
+      - k1pro_dropdown: bypass K1Pro Chinese-only language dropdown override
+      - background_focus: fix --RunInBackground focus-stealing IPC handover
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +20,16 @@ param(
     [string]$Mode = 'Check',
 
     [Parameter()]
+    [string[]]$Patches,
+
+    [Parameter()]
+    [switch]$All,
+
+    [Parameter()]
     [switch]$IncludeK1Pro,
+
+    [Parameter()]
+    [switch]$IncludeBackgroundFocus,
 
     [Parameter()]
     [switch]$FromBackup,
@@ -39,6 +51,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Script:DefaultTarget = 'C:\Program Files (x86)\StreamDock\StreamDock.exe'
+$Script:AllPatchIds = @('region_gate', 'k1pro_dropdown', 'background_focus')
 
 function Throw-PatchError {
     param([string]$Message)
@@ -329,41 +342,333 @@ function Verify-PatchAnchors {
     Throw-PatchError "Unknown anchor kind: $($Spec.AnchorKind)"
 }
 
-function Get-SelectedSpecs {
-    param([bool]$WithK1Pro)
+function Test-BytesEqual {
+    param(
+        [byte[]]$Data,
+        [int]$Offset,
+        [byte[]]$Expected
+    )
 
-    $regionSpec = [PSCustomObject]@{
-        PatchId          = 'region_gate'
-        UnpatchedPattern = [int[]]@(
-            0xFF, 0x15, -1, -1, -1, -1,
-            0x85, 0xC0,
-            0x74, 0x05,
-            0x45, 0x32, 0xFF,
-            0xEB, 0x03,
-            0x41, 0xB7, 0x01,
-            0xE8, -1, -1, -1, -1
-        )
-        PatchedPattern   = [int[]]@(
-            0xFF, 0x15, -1, -1, -1, -1,
-            0x85, 0xC0,
-            0x74, 0x05,
-            0x45, 0x32, 0xFF,
-            0xEB, 0x03,
-            0x41, 0xB7, 0x00,
-            0xE8, -1, -1, -1, -1
-        )
-        PivotIndex       = 16
-        PatchOffset      = 17
-        UnpatchedByte    = [byte]0x01
-        PatchedByte      = [byte]0x00
-        AnchorKind       = 'region_gate'
+    if ($Offset -lt 0 -or ($Offset + $Expected.Length) -gt $Data.Length) {
+        return $false
+    }
+    for ($i = 0; $i -lt $Expected.Length; $i++) {
+        if ($Data[$Offset + $i] -ne $Expected[$i]) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Inspect-BackgroundFocusCandidate {
+    param(
+        [byte[]]$Data,
+        [PSCustomObject]$Pe,
+        [PSCustomObject]$TextSec,
+        [PSCustomObject]$Spec,
+        [int]$MatchStart
+    )
+
+    $textRaw = $TextSec.RawPointer
+    $textSize = $TextSec.RawSize
+    $textBaseVa = $Pe.ImageBase + $TextSec.VirtualAddress
+    $textEndVa = $textBaseVa + [uint64]$textSize
+    $matchVa = $textBaseVa + [uint64]$MatchStart
+
+    # 1. Primary string anchor: lea rdx, [rip + disp] must resolve to "--RunInBackground"
+    $dispStr = [BitConverter]::ToInt32($Data, $textRaw + $MatchStart + 3)
+    $strTargetSigned = [int64]$matchVa + 7 + [int64]$dispStr
+    if ($strTargetSigned -le 0) {
+        return $null
+    }
+    $strVal = Read-CStrAtVa -Data $Data -Pe $Pe -Va ([uint64]$strTargetSigned)
+    if ($strVal -cne '--RunInBackground') {
+        return $null
     }
 
-    $list = New-Object System.Collections.Generic.List[object]
-    $list.Add($regionSpec)
+    $slotArg1 = $Data[$textRaw + $MatchStart + 11]
 
+    # 2. Surrounding function string anchors: "--------- requestType  ", ";", and "://"
+    $backLeas = Find-RipLeaTargets -Data $Data -Pe $Pe -TextSec $TextSec `
+        -StartOff ($MatchStart - 0x100) -EndOff $MatchStart
+    $reqHit = $backLeas | Where-Object { $_.Text -ceq '--------- requestType  ' } | Select-Object -First 1
+    $semiHit = $backLeas | Where-Object { $_.Text -ceq ';' } | Select-Object -First 1
+    if ($null -eq $reqHit -or $null -eq $semiHit) {
+        return $null
+    }
+
+    $fwdLeas = Find-RipLeaTargets -Data $Data -Pe $Pe -TextSec $TextSec `
+        -StartOff ($MatchStart + 26) -EndOff ($MatchStart + 0x40)
+    $schemeHit = $fwdLeas | Where-Object { $_.Text -ceq '://' } | Select-Object -First 1
+    if ($null -eq $schemeHit) {
+        return $null
+    }
+
+    # 3. Locate the preceding `args.size() <= 1` -> `jle show_va` check
+    $jleWinStart = [Math]::Max(0, $MatchStart - 0x60)
+    $jleWinLen = $MatchStart - $jleWinStart
+    $jlePat = [int[]]@(
+        0x48, 0x8D, 0x4C, 0x24, -1,
+        0xFF, 0x15, -1, -1, -1, -1,
+        0x83, 0xF8, 0x01,
+        0x0F, 0x8E, -1, -1, -1, -1
+    )
+    $jleHits = @(Find-MaskedPatternMatches -Data $Data -RegionStart ($textRaw + $jleWinStart) `
+        -RegionLength $jleWinLen -Pattern $jlePat -PivotIndex 15)
+    if ($jleHits.Count -ne 1) {
+        return $null
+    }
+
+    $jleOff = $jleWinStart + $jleHits[0]
+    $slotArgs = $Data[$textRaw + $jleOff + 4]
+    $jleRel32 = [BitConverter]::ToInt32($Data, $textRaw + $jleOff + 16)
+    $jleNextVa = $textBaseVa + [uint64]($jleOff + 20)
+    $showSigned = [int64]$jleNextVa + [int64]$jleRel32
+    if ($showSigned -le 0) {
+        return $null
+    }
+    $showVa = [uint64]$showSigned
+
+    $jeNextVa = $matchVa + 26
+    if ($showVa -le 11) {
+        return $null
+    }
+    $fallthroughVa = $showVa - 11
+    if ($fallthroughVa -le $jeNextVa -or ($showVa + 29) -gt $textEndVa) {
+        return $null
+    }
+
+    # 4. Verify fallthrough (~QString(&arg1)) -> showStreamDock() -> ~QStringList(&args) -> ~QString(&msg)
+    $ftOff = [int]($fallthroughVa - $textBaseVa)
+    $ftRaw = $textRaw + $ftOff
+    if (-not (Test-BytesEqual -Data $Data -Offset $ftRaw -Expected ([byte[]]@(0x48, 0x8D, 0x4C, 0x24, $slotArg1))) -or
+        -not (Test-BytesEqual -Data $Data -Offset ($ftRaw + 5) -Expected ([byte[]]@(0xFF, 0x15))) -or
+        -not (Test-BytesEqual -Data $Data -Offset ($ftRaw + 11) -Expected ([byte[]]@(0x49, 0x8B, 0xCF))) -or
+        $Data[$ftRaw + 14] -ne 0xE8 -or
+        $Data[$ftRaw + 19] -ne 0x90 -or
+        -not (Test-BytesEqual -Data $Data -Offset ($ftRaw + 20) -Expected ([byte[]]@(0x48, 0x8D, 0x4C, 0x24, $slotArgs))) -or
+        $Data[$ftRaw + 25] -ne 0xE8 -or
+        $Data[$ftRaw + 30] -ne 0x90 -or
+        -not (Test-BytesEqual -Data $Data -Offset ($ftRaw + 31) -Expected ([byte[]]@(0x49, 0x8B, 0xCD))) -or
+        -not (Test-BytesEqual -Data $Data -Offset ($ftRaw + 34) -Expected ([byte[]]@(0xFF, 0x15)))) {
+        return $null
+    }
+
+    $dtorRel1 = [BitConverter]::ToInt32($Data, $ftRaw + 7)
+    $dtorRel2 = [BitConverter]::ToInt32($Data, $ftRaw + 36)
+    $iatDtor1 = [int64]($fallthroughVa + 11) + [int64]$dtorRel1
+    $iatDtor2 = [int64]($fallthroughVa + 40) + [int64]$dtorRel2
+    if ($iatDtor1 -le 0 -or $iatDtor1 -ne $iatDtor2) {
+        return $null
+    }
+
+    $showCallRel = [BitConverter]::ToInt32($Data, $ftRaw + 15)
+    $showTargetSigned = [int64]($showVa + 8) + [int64]$showCallRel
+    $msgDtorVa = $fallthroughVa + 31
+
+    # 5. Locate the unique compiler-generated early-return cleanup block in [je_next_va, fallthrough_va)
+    $jeNextOff = $MatchStart + 26
+    $searchLen = $ftOff - $jeNextOff
+    $erPat = [int[]]@(
+        0x48, 0x8D, 0x4C, 0x24, [int]$slotArg1,
+        0xFF, 0x15, -1, -1, -1, -1,
+        0x90,
+        0x48, 0x8B, 0x44, 0x24, [int]$slotArgs
+    )
+    $erHits = @(Find-MaskedPatternMatches -Data $Data -RegionStart ($textRaw + $jeNextOff) `
+        -RegionLength $searchLen -Pattern $erPat -PivotIndex 13)
+
+    $erCandidates = New-Object System.Collections.Generic.List[uint64]
+    foreach ($relOff in $erHits) {
+        $erOff = $jeNextOff + $relOff
+        $erVa = $textBaseVa + [uint64]$erOff
+        $dtorRel3 = [BitConverter]::ToInt32($Data, $textRaw + $erOff + 7)
+        $iatDtor3 = [int64]($erVa + 11) + [int64]$dtorRel3
+        if ($iatDtor3 -ne $iatDtor1) {
+            continue
+        }
+
+        $jmpHi = [Math]::Min($ftOff - 6, $erOff + 0x90)
+        $jmpHits = New-Object System.Collections.Generic.List[int]
+        for ($pos = $erOff + 17; $pos -le $jmpHi; $pos++) {
+            if ($Data[$textRaw + $pos] -eq 0x90 -and $Data[$textRaw + $pos + 1] -eq 0xE9) {
+                $jmpRel = [BitConverter]::ToInt32($Data, $textRaw + $pos + 2)
+                $jmpTarget = [int64]($textBaseVa + [uint64]($pos + 6)) + [int64]$jmpRel
+                if ($jmpTarget -eq [int64]$msgDtorVa) {
+                    $jmpHits.Add($pos)
+                }
+            }
+        }
+        if ($jmpHits.Count -ne 1) {
+            continue
+        }
+
+        $callsShow = $false
+        $callLimit = $jmpHits[0] - 5
+        for ($pos = $erOff + 17; $pos -le $callLimit; $pos++) {
+            if ($Data[$textRaw + $pos] -eq 0xE8) {
+                $cRel = [BitConverter]::ToInt32($Data, $textRaw + $pos + 1)
+                $cTarget = [int64]($textBaseVa + [uint64]($pos + 5)) + [int64]$cRel
+                if ($cTarget -eq $showTargetSigned) {
+                    $callsShow = $true
+                    break
+                }
+            }
+        }
+        if ($callsShow) {
+            continue
+        }
+
+        $erCandidates.Add($erVa)
+    }
+
+    if ($erCandidates.Count -ne 1) {
+        return $null
+    }
+
+    $earlyReturnVa = $erCandidates[0]
+    $unpatchedRel64 = [int64]$fallthroughVa - [int64]$jeNextVa
+    $patchedRel64 = [int64]$earlyReturnVa - [int64]$jeNextVa
+    if ($unpatchedRel64 -eq $patchedRel64 -or
+        $unpatchedRel64 -lt [int32]::MinValue -or $unpatchedRel64 -gt [int32]::MaxValue -or
+        $patchedRel64 -lt [int32]::MinValue -or $patchedRel64 -gt [int32]::MaxValue) {
+        return $null
+    }
+
+    $actualRel32 = [BitConverter]::ToInt32($Data, $textRaw + $MatchStart + $Spec.PatchOffset)
+    $actualTarget = [int64]$jeNextVa + [int64]$actualRel32
+    if ($actualTarget -eq [int64]$fallthroughVa) {
+        $state = 'unpatched'
+    } elseif ($actualTarget -eq [int64]$earlyReturnVa) {
+        $state = 'patched'
+    } else {
+        return $null
+    }
+
+    $patchTextOff = $MatchStart + $Spec.PatchOffset
+    $fileOffset = $textRaw + $patchTextOff
+    $va = $textBaseVa + [uint64]$patchTextOff
+    $unpatchedBytes = [BitConverter]::GetBytes([int32]$unpatchedRel64)
+    $patchedBytes = [BitConverter]::GetBytes([int32]$patchedRel64)
+    $expectedSlice = if ($state -eq 'unpatched') { $unpatchedBytes } else { $patchedBytes }
+    if (-not (Test-BytesEqual -Data $Data -Offset $fileOffset -Expected $expectedSlice)) {
+        return $null
+    }
+
+    $details = ("anchors verified: '--RunInBackground' @ 0x{0:x}, '--------- requestType  ' @ 0x{1:x}, '://' @ 0x{2:x}, fallthrough=0x{3:x}, early_return=0x{4:x}" -f `
+        $matchVa, $reqHit.InstrVa, $schemeHit.InstrVa, $fallthroughVa, $earlyReturnVa)
+
+    return [PSCustomObject]@{
+        Spec           = $Spec
+        State          = $state
+        Va             = $va
+        FileOffset     = $fileOffset
+        UnpatchedBytes = $unpatchedBytes
+        PatchedBytes   = $patchedBytes
+        AnchorDetails  = $details
+    }
+}
+
+function Resolve-PatchIds {
+    param(
+        [string[]]$ExplicitPatches,
+        [bool]$AllPatches,
+        [bool]$WithK1Pro,
+        [bool]$WithBackgroundFocus
+    )
+
+    $hasExplicit = ($null -ne $ExplicitPatches -and $ExplicitPatches.Count -gt 0)
+    if (($hasExplicit -or $AllPatches) -and ($WithK1Pro -or $WithBackgroundFocus)) {
+        Throw-PatchError '-Patches/-All cannot be combined with -IncludeK1Pro or -IncludeBackgroundFocus.'
+    }
+    if ($hasExplicit -and $AllPatches) {
+        Throw-PatchError '-Patches and -All cannot be combined.'
+    }
+
+    $result = New-Object System.Collections.Generic.List[string]
+    if ($AllPatches) {
+        foreach ($patchId in $Script:AllPatchIds) {
+            $result.Add($patchId)
+        }
+        return ,$result
+    }
+
+    if ($hasExplicit) {
+        $tokens = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $ExplicitPatches) {
+            if ($null -eq $item) { continue }
+            foreach ($part in $item.Split(',')) {
+                $tok = $part.Trim().ToLowerInvariant()
+                if (-not [string]::IsNullOrEmpty($tok)) {
+                    $tokens.Add($tok)
+                }
+            }
+        }
+        if ($tokens.Count -eq 0) {
+            Throw-PatchError ("No patches specified. Valid IDs: {0}, all." -f ($Script:AllPatchIds -join ', '))
+        }
+        foreach ($tok in $tokens) {
+            if ($tok -eq 'all') {
+                foreach ($patchId in $Script:AllPatchIds) {
+                    if (-not $result.Contains($patchId)) {
+                        $result.Add($patchId)
+                    }
+                }
+            } elseif ($Script:AllPatchIds -contains $tok) {
+                if (-not $result.Contains($tok)) {
+                    $result.Add($tok)
+                }
+            } else {
+                Throw-PatchError ("Unknown patch ID '{0}'. Valid IDs: {1}, all." -f $tok, ($Script:AllPatchIds -join ', '))
+            }
+        }
+        return ,$result
+    }
+
+    $result.Add('region_gate')
     if ($WithK1Pro) {
-        $k1proSpec = [PSCustomObject]@{
+        $result.Add('k1pro_dropdown')
+    }
+    if ($WithBackgroundFocus) {
+        $result.Add('background_focus')
+    }
+    return ,$result
+}
+
+function Get-PatchSpecById {
+    param([string]$PatchId)
+
+    if ($PatchId -eq 'region_gate') {
+        return [PSCustomObject]@{
+            PatchId          = 'region_gate'
+            UnpatchedPattern = [int[]]@(
+                0xFF, 0x15, -1, -1, -1, -1,
+                0x85, 0xC0,
+                0x74, 0x05,
+                0x45, 0x32, 0xFF,
+                0xEB, 0x03,
+                0x41, 0xB7, 0x01,
+                0xE8, -1, -1, -1, -1
+            )
+            PatchedPattern   = [int[]]@(
+                0xFF, 0x15, -1, -1, -1, -1,
+                0x85, 0xC0,
+                0x74, 0x05,
+                0x45, 0x32, 0xFF,
+                0xEB, 0x03,
+                0x41, 0xB7, 0x00,
+                0xE8, -1, -1, -1, -1
+            )
+            PivotIndex       = 16
+            PatchOffset      = 17
+            UnpatchedByte    = [byte]0x01
+            PatchedByte      = [byte]0x00
+            AnchorKind       = 'region_gate'
+        }
+    }
+
+    if ($PatchId -eq 'k1pro_dropdown') {
+        return [PSCustomObject]@{
             PatchId          = 'k1pro_dropdown'
             UnpatchedPattern = [int[]]@(
                 0x48, 0x8D, 0x0D, -1, -1, -1, -1,
@@ -389,10 +694,38 @@ function Get-SelectedSpecs {
             PatchedByte      = [byte]0xEB
             AnchorKind       = 'k1pro_dropdown'
         }
-        $list.Add($k1proSpec)
     }
 
-    return $list
+    if ($PatchId -eq 'background_focus') {
+        return [PSCustomObject]@{
+            PatchId          = 'background_focus'
+            UnpatchedPattern = [int[]]@(
+                0x48, 0x8D, 0x15, -1, -1, -1, -1,
+                0x48, 0x8D, 0x4C, 0x24, -1,
+                0xFF, 0x15, -1, -1, -1, -1,
+                0x84, 0xC0,
+                0x0F, 0x84, -1, -1, -1, -1
+            )
+            PatchedPattern   = $null
+            PivotIndex       = 18
+            PatchOffset      = 22
+            UnpatchedByte    = $null
+            PatchedByte      = $null
+            AnchorKind       = 'background_focus'
+        }
+    }
+
+    Throw-PatchError "Unknown patch ID: $PatchId"
+}
+
+function Get-SelectedSpecs {
+    param([System.Collections.Generic.List[string]]$PatchIds)
+
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($patchId in $PatchIds) {
+        $list.Add((Get-PatchSpecById -PatchId $patchId))
+    }
+    return ,$list
 }
 
 function Inspect-PatchSite {
@@ -404,6 +737,23 @@ function Inspect-PatchSite {
 
     $textSec = $Pe.Sections['.text']
     $textBaseVa = $Pe.ImageBase + $textSec.VirtualAddress
+
+    if ($Spec.AnchorKind -eq 'background_focus') {
+        $verified = New-Object System.Collections.Generic.List[object]
+        foreach ($mStart in (Find-MaskedPatternMatches -Data $Data -RegionStart $textSec.RawPointer -RegionLength $textSec.RawSize -Pattern $Spec.UnpatchedPattern -PivotIndex $Spec.PivotIndex)) {
+            $st = Inspect-BackgroundFocusCandidate -Data $Data -Pe $Pe -TextSec $textSec -Spec $Spec -MatchStart $mStart
+            if ($null -ne $st) {
+                $verified.Add($st)
+            }
+        }
+        if ($verified.Count -eq 0) {
+            Throw-PatchError "[$($Spec.PatchId)] No anchor-verified match found. This StreamDock.exe build may be unsupported."
+        }
+        if ($verified.Count -gt 1) {
+            Throw-PatchError "[$($Spec.PatchId)] Ambiguous matches ($($verified.Count) verified sites); aborting fail-closed."
+        }
+        return $verified[0]
+    }
 
     $unpatchedHits = New-Object System.Collections.Generic.List[object]
     $patchedHits = New-Object System.Collections.Generic.List[object]
@@ -449,26 +799,28 @@ function Inspect-PatchSite {
     }
 
     return [PSCustomObject]@{
-        Spec          = $Spec
-        State         = $state
-        Va            = $va
-        FileOffset    = $fileOffset
-        AnchorDetails = $hit.Details
+        Spec           = $Spec
+        State          = $state
+        Va             = $va
+        FileOffset     = $fileOffset
+        UnpatchedBytes = [byte[]]@($Spec.UnpatchedByte)
+        PatchedBytes   = [byte[]]@($Spec.PatchedByte)
+        AnchorDetails  = $hit.Details
     }
 }
 
 function Inspect-AllPatches {
     param(
         [byte[]]$Data,
-        [bool]$WithK1Pro
+        [System.Collections.Generic.List[string]]$PatchIds
     )
 
     $pe = Parse-Pe32Plus -Data $Data
     $statuses = New-Object System.Collections.Generic.List[object]
-    foreach ($spec in (Get-SelectedSpecs -WithK1Pro $WithK1Pro)) {
+    foreach ($spec in (Get-SelectedSpecs -PatchIds $PatchIds)) {
         $statuses.Add((Inspect-PatchSite -Data $Data -Pe $pe -Spec $spec))
     }
-    return $statuses
+    return ,$statuses
 }
 
 function Get-Sha256Hex {
@@ -619,11 +971,12 @@ try {
         Throw-PatchError "Target file not found: $Target"
     }
     $resolvedTarget = (Resolve-Path -LiteralPath $Target).Path
-    $withK1Pro = [bool]$IncludeK1Pro
+    $selectedPatchIds = Resolve-PatchIds -ExplicitPatches $Patches -AllPatches ([bool]$All) `
+        -WithK1Pro ([bool]$IncludeK1Pro) -WithBackgroundFocus ([bool]$IncludeBackgroundFocus)
 
     if ($Mode -eq 'Check') {
         $data = [System.IO.File]::ReadAllBytes($resolvedTarget)
-        $statuses = Inspect-AllPatches -Data $data -WithK1Pro $withK1Pro
+        $statuses = Inspect-AllPatches -Data $data -PatchIds $selectedPatchIds
         Write-StatusReport -TargetPath $resolvedTarget -HashHex (Get-Sha256Hex -Data $data) -Statuses $statuses
         exit 0
     }
@@ -646,10 +999,11 @@ try {
             $argParts.Add((Format-CliArg $resolvedTarget))
             $argParts.Add('-Mode')
             $argParts.Add($Mode)
+            $argParts.Add('-Patches')
+            $argParts.Add((Format-CliArg ($selectedPatchIds -join ',')))
             $argParts.Add('-ElevatedChild')
             $argParts.Add('-OutputLog')
             $argParts.Add((Format-CliArg $tmpLog))
-            if ($IncludeK1Pro) { $argParts.Add('-IncludeK1Pro') }
             if ($FromBackup) { $argParts.Add('-FromBackup') }
             if ($NoBackup) { $argParts.Add('-NoBackup') }
 
@@ -690,7 +1044,7 @@ try {
     if ($Mode -eq 'Apply') {
         $original = [System.IO.File]::ReadAllBytes($resolvedTarget)
         $origHash = Get-Sha256Hex -Data $original
-        $statuses = Inspect-AllPatches -Data $original -WithK1Pro $withK1Pro
+        $statuses = Inspect-AllPatches -Data $original -PatchIds $selectedPatchIds
 
         $toFlip = @($statuses | Where-Object { $_.State -eq 'unpatched' })
         if ($toFlip.Count -eq 0) {
@@ -718,13 +1072,26 @@ try {
 
         $expectedBytes = @{}
         foreach ($st in $toFlip) {
-            $patched[$st.FileOffset] = $st.Spec.PatchedByte
-            $expectedBytes[$st.FileOffset] = $st.Spec.PatchedByte
+            if ($st.UnpatchedBytes.Length -ne $st.PatchedBytes.Length) {
+                Throw-PatchError "[$($st.Spec.PatchId)] Internal byte length mismatch."
+            }
+            for ($i = 0; $i -lt $st.UnpatchedBytes.Length; $i++) {
+                $off = $st.FileOffset + $i
+                $oldB = $st.UnpatchedBytes[$i]
+                $newB = $st.PatchedBytes[$i]
+                if ($patched[$off] -ne $oldB) {
+                    Throw-PatchError ("[$($st.Spec.PatchId)] Pre-write mismatch at 0x{0:x}: expected 0x{1:x2}, found 0x{2:x2}." -f $off, $oldB, $patched[$off])
+                }
+                if ($oldB -ne $newB) {
+                    $patched[$off] = $newB
+                    $expectedBytes[$off] = $newB
+                }
+            }
         }
 
         Assert-ExactByteDiffs -Before $original -After $patched -ExpectedBytes $expectedBytes
 
-        $verifyStatuses = Inspect-AllPatches -Data $patched -WithK1Pro $withK1Pro
+        $verifyStatuses = Inspect-AllPatches -Data $patched -PatchIds $selectedPatchIds
         if (@($verifyStatuses | Where-Object { $_.State -ne 'patched' }).Count -gt 0) {
             Throw-PatchError "Post-patch verification failed: not all selected patches report 'patched'."
         }
@@ -748,7 +1115,7 @@ try {
                 Throw-PatchError "Backup file not found: $backupPath"
             }
             $bakBytes = [System.IO.File]::ReadAllBytes($backupPath)
-            [void](Inspect-AllPatches -Data $bakBytes -WithK1Pro $withK1Pro)
+            [void](Inspect-AllPatches -Data $bakBytes -PatchIds $selectedPatchIds)
             $curHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
             $bakHash = Get-Sha256Hex -Data $bakBytes
             if ($curHash -eq $bakHash) {
@@ -766,7 +1133,7 @@ try {
 
         $current = [System.IO.File]::ReadAllBytes($resolvedTarget)
         $curHash = Get-Sha256Hex -Data $current
-        $statuses = Inspect-AllPatches -Data $current -WithK1Pro $withK1Pro
+        $statuses = Inspect-AllPatches -Data $current -PatchIds $selectedPatchIds
 
         $toRevert = @($statuses | Where-Object { $_.State -eq 'patched' })
         if ($toRevert.Count -eq 0) {
@@ -780,13 +1147,26 @@ try {
 
         $expectedBytes = @{}
         foreach ($st in $toRevert) {
-            $reverted[$st.FileOffset] = $st.Spec.UnpatchedByte
-            $expectedBytes[$st.FileOffset] = $st.Spec.UnpatchedByte
+            if ($st.UnpatchedBytes.Length -ne $st.PatchedBytes.Length) {
+                Throw-PatchError "[$($st.Spec.PatchId)] Internal byte length mismatch."
+            }
+            for ($i = 0; $i -lt $st.PatchedBytes.Length; $i++) {
+                $off = $st.FileOffset + $i
+                $oldB = $st.PatchedBytes[$i]
+                $newB = $st.UnpatchedBytes[$i]
+                if ($reverted[$off] -ne $oldB) {
+                    Throw-PatchError ("[$($st.Spec.PatchId)] Pre-revert mismatch at 0x{0:x}: expected 0x{1:x2}, found 0x{2:x2}." -f $off, $oldB, $reverted[$off])
+                }
+                if ($oldB -ne $newB) {
+                    $reverted[$off] = $newB
+                    $expectedBytes[$off] = $newB
+                }
+            }
         }
 
         Assert-ExactByteDiffs -Before $current -After $reverted -ExpectedBytes $expectedBytes
 
-        $verifyStatuses = Inspect-AllPatches -Data $reverted -WithK1Pro $withK1Pro
+        $verifyStatuses = Inspect-AllPatches -Data $reverted -PatchIds $selectedPatchIds
         if (@($verifyStatuses | Where-Object { $_.State -ne 'unpatched' }).Count -gt 0) {
             Throw-PatchError "Post-revert verification failed: not all selected patches report 'unpatched'."
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotent, anchor-verified patcher for StreamDock.exe mainland China language lock."""
+"""Idempotent, anchor-verified binary patcher for StreamDock.exe."""
 
 from __future__ import annotations
 
@@ -58,10 +58,10 @@ class PatchSpec:
     patch_id: str
     description: str
     unpatched_regex: re.Pattern[bytes]
-    patched_regex: re.Pattern[bytes]
+    patched_regex: re.Pattern[bytes] | None
     patch_offset: int
-    unpatched_byte: int
-    patched_byte: int
+    unpatched_byte: int | None
+    patched_byte: int | None
     anchor_kind: str
 
 
@@ -71,7 +71,12 @@ class PatchStatus:
     state: str  # "unpatched" or "patched"
     va: int
     file_offset: int
+    unpatched_bytes: bytes
+    patched_bytes: bytes
     anchor_details: str
+
+
+ALL_PATCH_IDS: tuple[str, ...] = ("region_gate", "k1pro_dropdown", "background_focus")
 
 
 PATCH_SPECS: dict[str, PatchSpec] = {
@@ -106,6 +111,22 @@ PATCH_SPECS: dict[str, PatchSpec] = {
         unpatched_byte=0x74,
         patched_byte=0xEB,
         anchor_kind="k1pro_dropdown",
+    ),
+    "background_focus": PatchSpec(
+        patch_id="background_focus",
+        description=(
+            "Fix StreamDock::restoreWindow --RunInBackground focus-stealing handover "
+            "(clean early return without calling showStreamDock)"
+        ),
+        unpatched_regex=re.compile(
+            rb"\x48\x8d\x15.{4}\x48\x8d\x4c\x24.\xff\x15.{4}\x84\xc0\x0f\x84.{4}",
+            re.S,
+        ),
+        patched_regex=None,
+        patch_offset=22,
+        unpatched_byte=None,
+        patched_byte=None,
+        anchor_kind="background_focus",
     ),
 }
 
@@ -256,11 +277,202 @@ def verify_anchors(
     raise PatchError(f"Unknown anchor kind: {spec.anchor_kind}")
 
 
+_JLE_ARGS_SIZE_RE = re.compile(
+    rb"\x48\x8d\x4c\x24.\xff\x15.{4}\x83\xf8\x01\x0f\x8e.{4}",
+    re.S,
+)
+
+
+def inspect_background_focus_candidate(
+    data: bytes, pe: PeImage, text_sec: PeSection, spec: PatchSpec, match_start: int
+) -> PatchStatus | None:
+    """Verify StreamDock::restoreWindow --RunInBackground branch and cleanup targets."""
+    text_raw = text_sec.raw_pointer
+    text_size = text_sec.raw_size
+    text_base_va = pe.image_base + text_sec.virtual_address
+    text_end_va = text_base_va + text_size
+    match_va = text_base_va + match_start
+
+    # 1. Primary string anchor: lea rdx, [rip + disp] must resolve to "--RunInBackground"
+    disp_str = struct.unpack_from("<i", data, text_raw + match_start + 3)[0]
+    if read_cstr_at_va(data, pe, match_va + 7 + disp_str) != "--RunInBackground":
+        return None
+
+    slot_arg1 = data[text_raw + match_start + 11]
+
+    # 2. Surrounding function string anchors: "--------- requestType  ", ";", and "://"
+    back_leas = iter_rip_lea_targets(data, pe, text_sec, match_start - 0x100, match_start)
+    req_hit = next((x for x in back_leas if x[2] == "--------- requestType  "), None)
+    semi_hit = next((x for x in back_leas if x[2] == ";"), None)
+    if req_hit is None or semi_hit is None:
+        return None
+
+    fwd_leas = iter_rip_lea_targets(data, pe, text_sec, match_start + 26, match_start + 0x40)
+    scheme_hit = next((x for x in fwd_leas if x[2] == "://"), None)
+    if scheme_hit is None:
+        return None
+
+    # 3. Locate the preceding `args.size() <= 1` -> `jle show_va` check
+    jle_win_start = max(0, match_start - 0x60)
+    jle_window = data[text_raw + jle_win_start : text_raw + match_start]
+    jle_hits = list(_JLE_ARGS_SIZE_RE.finditer(jle_window))
+    if len(jle_hits) != 1:
+        return None
+
+    jle_off = jle_win_start + jle_hits[0].start()
+    slot_args = data[text_raw + jle_off + 4]
+    jle_rel32 = struct.unpack_from("<i", data, text_raw + jle_off + 16)[0]
+    jle_next_va = text_base_va + jle_off + 20
+    show_va = jle_next_va + jle_rel32
+
+    je_next_va = match_va + 26
+    fallthrough_va = show_va - 11
+    if not (je_next_va < fallthrough_va and show_va + 29 <= text_end_va):
+        return None
+
+    # 4. Verify fallthrough (~QString(&arg1)) -> showStreamDock() -> ~QStringList(&args) -> ~QString(&msg)
+    ft_off = fallthrough_va - text_base_va
+    ft_raw = text_raw + ft_off
+    if (
+        data[ft_raw : ft_raw + 5] != bytes((0x48, 0x8D, 0x4C, 0x24, slot_arg1))
+        or data[ft_raw + 5 : ft_raw + 7] != b"\xff\x15"
+        or data[ft_raw + 11 : ft_raw + 14] != b"\x49\x8b\xcf"
+        or data[ft_raw + 14] != 0xE8
+        or data[ft_raw + 19] != 0x90
+        or data[ft_raw + 20 : ft_raw + 25] != bytes((0x48, 0x8D, 0x4C, 0x24, slot_args))
+        or data[ft_raw + 25] != 0xE8
+        or data[ft_raw + 30] != 0x90
+        or data[ft_raw + 31 : ft_raw + 34] != b"\x49\x8b\xcd"
+        or data[ft_raw + 34 : ft_raw + 36] != b"\xff\x15"
+    ):
+        return None
+
+    dtor_rel1 = struct.unpack_from("<i", data, ft_raw + 7)[0]
+    dtor_rel2 = struct.unpack_from("<i", data, ft_raw + 36)[0]
+    iat_qstr_dtor = (fallthrough_va + 11) + dtor_rel1
+    iat_qstr_dtor_msg = (fallthrough_va + 40) + dtor_rel2
+    if iat_qstr_dtor != iat_qstr_dtor_msg:
+        return None
+
+    show_call_rel = struct.unpack_from("<i", data, ft_raw + 15)[0]
+    show_target_va = (show_va + 8) + show_call_rel
+    msg_dtor_va = fallthrough_va + 31  # show_va + 20
+
+    # 5. Locate the unique compiler-generated early-return cleanup block in [je_next_va, fallthrough_va)
+    #    that destroys arg1 ([rsp+slot_arg1]), destroys args ([rsp+slot_args]), and jumps to msg_dtor_va.
+    je_next_off = match_start + 26
+    er_pat = re.compile(
+        re.escape(bytes((0x48, 0x8D, 0x4C, 0x24, slot_arg1)))
+        + rb"\xff\x15.{4}\x90"
+        + re.escape(bytes((0x48, 0x8B, 0x44, 0x24, slot_args))),
+        re.S,
+    )
+    er_candidates: list[int] = []
+    search_slice = data[text_raw + je_next_off : text_raw + ft_off]
+    for m in er_pat.finditer(search_slice):
+        er_off = je_next_off + m.start()
+        er_va = text_base_va + er_off
+        dtor_rel3 = struct.unpack_from("<i", data, text_raw + er_off + 7)[0]
+        if (er_va + 11) + dtor_rel3 != iat_qstr_dtor:
+            continue
+
+        # Find `nop; jmp msg_dtor_va` closing the inlined QStringList destructor
+        jmp_hi = min(ft_off - 6, er_off + 0x90)
+        jmp_hits: list[int] = []
+        for pos in range(er_off + 17, jmp_hi + 1):
+            if data[text_raw + pos] == 0x90 and data[text_raw + pos + 1] == 0xE9:
+                jmp_rel = struct.unpack_from("<i", data, text_raw + pos + 2)[0]
+                if (text_base_va + pos + 6) + jmp_rel == msg_dtor_va:
+                    jmp_hits.append(pos)
+        if len(jmp_hits) != 1:
+            continue
+
+        # Sanity invariant: the early-return block must not call showStreamDock
+        calls_show = False
+        for pos in range(er_off + 17, jmp_hits[0] - 4):
+            if data[text_raw + pos] == 0xE8:
+                rel = struct.unpack_from("<i", data, text_raw + pos + 1)[0]
+                if (text_base_va + pos + 5) + rel == show_target_va:
+                    calls_show = True
+                    break
+        if calls_show:
+            continue
+
+        er_candidates.append(er_va)
+
+    if len(er_candidates) != 1:
+        return None
+
+    early_return_va = er_candidates[0]
+    unpatched_rel32 = fallthrough_va - je_next_va
+    patched_rel32 = early_return_va - je_next_va
+    if unpatched_rel32 == patched_rel32:
+        return None
+    if not (-0x80000000 <= unpatched_rel32 <= 0x7FFFFFFF):
+        return None
+    if not (-0x80000000 <= patched_rel32 <= 0x7FFFFFFF):
+        return None
+
+    actual_rel32 = struct.unpack_from("<i", data, text_raw + match_start + spec.patch_offset)[0]
+    actual_target_va = je_next_va + actual_rel32
+    if actual_target_va == fallthrough_va:
+        state = "unpatched"
+    elif actual_target_va == early_return_va:
+        state = "patched"
+    else:
+        return None
+
+    patch_text_off = match_start + spec.patch_offset
+    file_offset = text_raw + patch_text_off
+    va = text_base_va + patch_text_off
+    unpatched_bytes = struct.pack("<i", unpatched_rel32)
+    patched_bytes = struct.pack("<i", patched_rel32)
+    expected_bytes = unpatched_bytes if state == "unpatched" else patched_bytes
+    if data[file_offset : file_offset + 4] != expected_bytes:
+        return None
+
+    details = (
+        f"anchors verified: '--RunInBackground' @ {hex(match_va)}, "
+        f"'--------- requestType  ' @ {hex(req_hit[0])}, "
+        f"'://' @ {hex(scheme_hit[0])}, "
+        f"fallthrough={hex(fallthrough_va)}, early_return={hex(early_return_va)}"
+    )
+    return PatchStatus(
+        spec=spec,
+        state=state,
+        va=va,
+        file_offset=file_offset,
+        unpatched_bytes=unpatched_bytes,
+        patched_bytes=patched_bytes,
+        anchor_details=details,
+    )
+
+
 def inspect_patch(data: bytes, pe: PeImage, spec: PatchSpec) -> PatchStatus:
     """Locate and uniquely classify a patch site; fail closed on ambiguity."""
     text_sec = pe.get_section(".text")
     text_bytes = data[text_sec.raw_pointer : text_sec.raw_pointer + text_sec.raw_size]
     text_base_va = pe.image_base + text_sec.virtual_address
+
+    if spec.anchor_kind == "background_focus":
+        verified: list[PatchStatus] = []
+        for m in spec.unpatched_regex.finditer(text_bytes):
+            st = inspect_background_focus_candidate(data, pe, text_sec, spec, m.start())
+            if st is not None:
+                verified.append(st)
+        if len(verified) == 0:
+            raise PatchError(
+                f"[{spec.patch_id}] No anchor-verified match found. "
+                "This StreamDock.exe build may be unsupported."
+            )
+        if len(verified) > 1:
+            raise PatchError(
+                f"[{spec.patch_id}] Ambiguous matches ({len(verified)} verified sites); aborting fail-closed."
+            )
+        return verified[0]
+
+    assert spec.patched_regex is not None
+    assert spec.unpatched_byte is not None and spec.patched_byte is not None
 
     verified_unpatched: list[tuple[int, str]] = []
     verified_patched: list[tuple[int, str]] = []
@@ -310,6 +522,8 @@ def inspect_patch(data: bytes, pe: PeImage, spec: PatchSpec) -> PatchStatus:
         state=state,
         va=va,
         file_offset=file_offset,
+        unpatched_bytes=bytes((spec.unpatched_byte,)),
+        patched_bytes=bytes((spec.patched_byte,)),
         anchor_details=details,
     )
 
@@ -474,16 +688,66 @@ def atomic_write_bytes(target: Path, payload: bytes) -> None:
         raise
 
 
-def selected_specs(include_k1pro: bool) -> list[PatchSpec]:
+def parse_patch_list(raw_values: list[str] | tuple[str, ...]) -> list[str]:
+    """Parse comma-separated patch IDs (or 'all') preserving canonical order without duplicates."""
+    tokens: list[str] = []
+    for item in raw_values:
+        for part in item.split(","):
+            tok = part.strip().lower()
+            if tok:
+                tokens.append(tok)
+    if not tokens:
+        raise PatchError(
+            f"No patches specified. Valid IDs: {', '.join(ALL_PATCH_IDS)}, all."
+        )
+
+    selected: list[str] = []
+    for tok in tokens:
+        if tok == "all":
+            for pid in ALL_PATCH_IDS:
+                if pid not in selected:
+                    selected.append(pid)
+        elif tok in PATCH_SPECS:
+            if tok not in selected:
+                selected.append(tok)
+        else:
+            raise PatchError(
+                f"Unknown patch ID '{tok}'. Valid IDs: {', '.join(ALL_PATCH_IDS)}, all."
+            )
+    return selected
+
+
+def selected_specs(
+    include_k1pro: bool = False,
+    *,
+    include_background_focus: bool = False,
+    patch_ids: list[str] | tuple[str, ...] | None = None,
+) -> list[PatchSpec]:
+    if patch_ids is not None:
+        ids = parse_patch_list(list(patch_ids))
+        return [PATCH_SPECS[pid] for pid in ids]
     specs = [PATCH_SPECS["region_gate"]]
     if include_k1pro:
         specs.append(PATCH_SPECS["k1pro_dropdown"])
+    if include_background_focus:
+        specs.append(PATCH_SPECS["background_focus"])
     return specs
 
 
-def inspect_all(data: bytes, include_k1pro: bool) -> tuple[PeImage, list[PatchStatus]]:
+def inspect_all(
+    data: bytes,
+    include_k1pro: bool = False,
+    *,
+    include_background_focus: bool = False,
+    patch_ids: list[str] | tuple[str, ...] | None = None,
+) -> tuple[PeImage, list[PatchStatus]]:
     pe = parse_pe32_plus(data)
-    statuses = [inspect_patch(data, pe, spec) for spec in selected_specs(include_k1pro)]
+    specs = selected_specs(
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
+    statuses = [inspect_patch(data, pe, spec) for spec in specs]
     return pe, statuses
 
 
@@ -497,9 +761,20 @@ def print_status_report(target: Path, data_hash: str, statuses: list[PatchStatus
         )
 
 
-def run_check(target: Path, include_k1pro: bool) -> int:
+def run_check(
+    target: Path,
+    include_k1pro: bool = False,
+    *,
+    include_background_focus: bool = False,
+    patch_ids: list[str] | tuple[str, ...] | None = None,
+) -> int:
     data = target.read_bytes()
-    _, statuses = inspect_all(data, include_k1pro)
+    _, statuses = inspect_all(
+        data,
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
     print_status_report(target, sha256_bytes(data), statuses)
     return 0
 
@@ -531,11 +806,23 @@ def assert_exact_byte_diffs(
         raise PatchError(f"Self-check failed: unexpected diff in tail starting at {hex(cursor)}.")
 
 
-def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
+def run_apply(
+    target: Path,
+    include_k1pro: bool = False,
+    no_backup: bool = False,
+    *,
+    include_background_focus: bool = False,
+    patch_ids: list[str] | tuple[str, ...] | None = None,
+) -> int:
     ensure_target_not_running(target)
     original = target.read_bytes()
     orig_hash = sha256_bytes(original)
-    _, statuses = inspect_all(original, include_k1pro)
+    _, statuses = inspect_all(
+        original,
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
 
     to_flip = [st for st in statuses if st.state == "unpatched"]
     if not to_flip:
@@ -560,13 +847,28 @@ def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
     patched = bytearray(original)
     expected_bytes: dict[int, int] = {}
     for st in to_flip:
-        patched[st.file_offset] = st.spec.patched_byte
-        expected_bytes[st.file_offset] = st.spec.patched_byte
+        if len(st.unpatched_bytes) != len(st.patched_bytes):
+            raise PatchError(f"[{st.spec.patch_id}] Internal byte length mismatch.")
+        for idx, (old_b, new_b) in enumerate(zip(st.unpatched_bytes, st.patched_bytes)):
+            off = st.file_offset + idx
+            if patched[off] != old_b:
+                raise PatchError(
+                    f"[{st.spec.patch_id}] Pre-write mismatch at {hex(off)}: "
+                    f"expected {hex(old_b)}, found {hex(patched[off])}."
+                )
+            if old_b != new_b:
+                patched[off] = new_b
+                expected_bytes[off] = new_b
 
     assert_exact_byte_diffs(original, patched, expected_bytes)
 
     patched_bytes = bytes(patched)
-    _, verify_statuses = inspect_all(patched_bytes, include_k1pro)
+    _, verify_statuses = inspect_all(
+        patched_bytes,
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
     if any(st.state != "patched" for st in verify_statuses):
         raise PatchError("Post-patch verification failed: not all selected patches report 'patched'.")
 
@@ -580,7 +882,14 @@ def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
     return 0
 
 
-def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
+def run_revert(
+    target: Path,
+    include_k1pro: bool = False,
+    from_backup: bool = False,
+    *,
+    include_background_focus: bool = False,
+    patch_ids: list[str] | tuple[str, ...] | None = None,
+) -> int:
     ensure_target_not_running(target)
 
     if from_backup:
@@ -588,7 +897,12 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
         if not backup.is_file():
             raise PatchError(f"Backup file not found: {backup}")
         bak_bytes = backup.read_bytes()
-        inspect_all(bak_bytes, include_k1pro)
+        inspect_all(
+            bak_bytes,
+            include_k1pro=include_k1pro,
+            include_background_focus=include_background_focus,
+            patch_ids=patch_ids,
+        )
         cur_hash = sha256_bytes(target.read_bytes())
         bak_hash = sha256_bytes(bak_bytes)
         if cur_hash == bak_hash:
@@ -603,7 +917,12 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
 
     current = target.read_bytes()
     cur_hash = sha256_bytes(current)
-    _, statuses = inspect_all(current, include_k1pro)
+    _, statuses = inspect_all(
+        current,
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
 
     to_revert = [st for st in statuses if st.state == "patched"]
     if not to_revert:
@@ -614,13 +933,28 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
     reverted = bytearray(current)
     expected_bytes: dict[int, int] = {}
     for st in to_revert:
-        reverted[st.file_offset] = st.spec.unpatched_byte
-        expected_bytes[st.file_offset] = st.spec.unpatched_byte
+        if len(st.unpatched_bytes) != len(st.patched_bytes):
+            raise PatchError(f"[{st.spec.patch_id}] Internal byte length mismatch.")
+        for idx, (old_b, new_b) in enumerate(zip(st.patched_bytes, st.unpatched_bytes)):
+            off = st.file_offset + idx
+            if reverted[off] != old_b:
+                raise PatchError(
+                    f"[{st.spec.patch_id}] Pre-revert mismatch at {hex(off)}: "
+                    f"expected {hex(old_b)}, found {hex(reverted[off])}."
+                )
+            if old_b != new_b:
+                reverted[off] = new_b
+                expected_bytes[off] = new_b
 
     assert_exact_byte_diffs(current, reverted, expected_bytes)
 
     reverted_bytes = bytes(reverted)
-    _, verify_statuses = inspect_all(reverted_bytes, include_k1pro)
+    _, verify_statuses = inspect_all(
+        reverted_bytes,
+        include_k1pro=include_k1pro,
+        include_background_focus=include_background_focus,
+        patch_ids=patch_ids,
+    )
     if any(st.state != "unpatched" for st in verify_statuses):
         raise PatchError("Post-revert verification failed: not all selected patches report 'unpatched'.")
 
@@ -636,7 +970,7 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Anchor-verified patcher for StreamDock.exe mainland China language lock."
+        description="Idempotent, anchor-verified binary patcher for StreamDock.exe."
     )
     parser.add_argument(
         "--target",
@@ -649,9 +983,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument("--apply", action="store_true", help="Apply patch to target executable")
     mode_group.add_argument("--revert", action="store_true", help="Revert patch on target executable")
     parser.add_argument(
+        "--patches",
+        action="append",
+        default=None,
+        help=(
+            "Comma-separated patch IDs to select explicitly "
+            f"({', '.join(ALL_PATCH_IDS)}, or all). Overrides default region_gate selection."
+        ),
+    )
+    parser.add_argument(
+        "--all",
+        dest="all_patches",
+        action="store_true",
+        help="Select all available patches (equivalent to --patches all)",
+    )
+    parser.add_argument(
         "--include-k1pro",
         action="store_true",
         help="Also include the SDSetting K1Pro Chinese-only dropdown patch",
+    )
+    parser.add_argument(
+        "--include-background-focus",
+        action="store_true",
+        help="Also include the StreamDock::restoreWindow --RunInBackground focus-stealing fix",
     )
     parser.add_argument(
         "--from-backup",
@@ -705,6 +1059,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--from-backup is only valid with --revert.")
     if args.no_backup and not args.apply:
         parser.error("--no-backup is only valid with --apply.")
+    if (args.patches is not None or args.all_patches) and (
+        args.include_k1pro or args.include_background_focus
+    ):
+        parser.error(
+            "--patches/--all cannot be combined with --include-k1pro or --include-background-focus."
+        )
+    if args.patches is not None and args.all_patches:
+        parser.error("--patches and --all cannot be combined.")
+
+    explicit_patch_ids: list[str] | None = None
+    if args.all_patches:
+        explicit_patch_ids = list(ALL_PATCH_IDS)
+    elif args.patches is not None:
+        try:
+            explicit_patch_ids = parse_patch_list(args.patches)
+        except PatchError as exc:
+            parser.error(str(exc))
 
     target: Path = args.target
     if not target.is_file():
@@ -726,8 +1097,13 @@ def main(argv: list[str] | None = None) -> int:
             elevate_args.append("--apply")
         elif args.revert:
             elevate_args.append("--revert")
-        if args.include_k1pro:
-            elevate_args.append("--include-k1pro")
+        if explicit_patch_ids is not None:
+            elevate_args.extend(["--patches", ",".join(explicit_patch_ids)])
+        else:
+            if args.include_k1pro:
+                elevate_args.append("--include-k1pro")
+            if args.include_background_focus:
+                elevate_args.append("--include-background-focus")
         if args.from_backup:
             elevate_args.append("--from-backup")
         if args.no_backup:
@@ -760,10 +1136,27 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr = _TeeTextIO(orig_stderr, log_handle)
 
         if args.apply:
-            return run_apply(resolved_target, include_k1pro=args.include_k1pro, no_backup=args.no_backup)
+            return run_apply(
+                resolved_target,
+                include_k1pro=args.include_k1pro,
+                no_backup=args.no_backup,
+                include_background_focus=args.include_background_focus,
+                patch_ids=explicit_patch_ids,
+            )
         if args.revert:
-            return run_revert(resolved_target, include_k1pro=args.include_k1pro, from_backup=args.from_backup)
-        return run_check(resolved_target, include_k1pro=args.include_k1pro)
+            return run_revert(
+                resolved_target,
+                include_k1pro=args.include_k1pro,
+                from_backup=args.from_backup,
+                include_background_focus=args.include_background_focus,
+                patch_ids=explicit_patch_ids,
+            )
+        return run_check(
+            resolved_target,
+            include_k1pro=args.include_k1pro,
+            include_background_focus=args.include_background_focus,
+            patch_ids=explicit_patch_ids,
+        )
     except PatchError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
